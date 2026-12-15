@@ -1,11 +1,10 @@
 """The deal service over HTTP (`deals serve`): one Starlette app on one port.
 
-- GET /api/find?q=&when=&stores=&limit=  the find_offers answer, with the German speech text
-- GET /api/watchlist?when=               the watchlist_deals answer
-- GET /api/status                        the deals://status answer
-- POST /api/shopping-list {"offer_key"}  the add_to_shopping_list answer, for the push action
-- POST /api/watchlist/remove {"item"}    the watchlist_remove answer, for the push action
-- /mcp                                   the MCP server (`mcp_server.py`)
+- GET /api/find?q=&when=&stores=&limit=  offers for a product, with the German speech text
+- GET /api/watchlist?when=               what the last watchlist run matched
+- GET /api/status                        the last run, the search budget and Marktguru's health
+- POST /api/shopping-list {"offer_key"}  puts an offer on the shopping list, for the push action
+- POST /api/watchlist/remove {"item"}    takes an item off the watchlist, for the push action
 - GET /healthz                           store reachability and the age of the last watchlist run
 
 Every path except /healthz needs `Authorization: Bearer <DEAL_SERVICE_TOKEN>`.
@@ -18,7 +17,6 @@ import logging
 import sys
 
 import uvicorn
-from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
@@ -28,7 +26,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from deals import mcp_server, query
+from deals import query
 from deals.service import ConfigError, DealService, InvalidRequest, ServiceError, Settings
 
 log = logging.getLogger(__name__)
@@ -37,8 +35,7 @@ OPEN_PATHS = {"/healthz"}
 
 
 class BearerAuth:
-    """Answers 401 to every request without the service token, except OPEN_PATHS.
-    Plain ASGI, so the MCP endpoint's streamed responses pass through untouched."""
+    """Answers 401 to every request without the service token, except OPEN_PATHS."""
 
     def __init__(self, app: ASGIApp, token: str):
         self.app = app
@@ -86,16 +83,6 @@ async def _body_field(request: Request, field: str) -> str:
 
 
 def create_app(service: DealService) -> Starlette:
-    mcp_app = mcp_server.build_server(service).streamable_http_app(
-        streamable_http_path="/mcp",
-        stateless_http=True,
-        json_response=True,
-        # The SDK's Host/Origin check guards a localhost server against DNS
-        # rebinding; this one serves the LAN under whatever name or address it
-        # is reached by, and a rebinding page cannot send the bearer token.
-        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
-    )
-
     # Sync endpoints run in Starlette's thread pool: Marktguru and SQLite calls block.
     def find(request: Request) -> JSONResponse:
         params = request.query_params
@@ -131,11 +118,8 @@ def create_app(service: DealService) -> Starlette:
             Route("/api/status", status),
             Route("/api/shopping-list", push_action(service.add_to_shopping_list, "offer_key"), methods=["POST"]),
             Route("/api/watchlist/remove", push_action(service.watchlist_remove, "item"), methods=["POST"]),
-            *mcp_app.routes,
         ],
         middleware=[Middleware(BearerAuth, token=service.settings.token)],
-        # Runs the MCP session manager, which serves /mcp.
-        lifespan=lambda app: mcp_app.router.lifespan_context(mcp_app),
     )
 
 

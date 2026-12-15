@@ -31,7 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     output.add_argument("--json", action="store_true", help="print the result as JSON")
     output.add_argument("--speech", action="store_true", help="print the short German answer for Home Assistant")
     find.add_argument("-v", "--verbose", action="store_true", help="log Marktguru and store activity to stderr")
-    serve = commands.add_parser("serve", help="run the deal service: JSON API, MCP server and /healthz on one port")
+    serve = commands.add_parser("serve", help="run the deal service: JSON API and /healthz on one port")
     serve.add_argument("--host", default="0.0.0.0", help="address to listen on (default: all)")
     serve.add_argument("--port", type=int, default=8000, help="port to listen on (default: 8000)")
     args = parser.parse_args(argv)
@@ -41,7 +41,7 @@ def main(argv: list[str] | None = None) -> int:
         return watchlist_run.run()
     if args.command == "serve":
         logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
-        # Imported here, so the batch and `find` never load the MCP SDK.
+        # Imported here, so the batch and `find` never load the web framework.
         from deals import api
 
         return api.serve(args.host, args.port)

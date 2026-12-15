@@ -1,6 +1,5 @@
 """The deal service end to end: a real uvicorn server on a local port, called
-through its JSON API with requests and through its MCP endpoint with the MCP
-SDK's own Streamable HTTP client. Marktguru and Home Assistant are fakes at
+through its JSON API with requests. Marktguru and Home Assistant are fakes at
 the HTTP level; the store, cache, budget, query engine and `ha` client are real."""
 from __future__ import annotations
 
@@ -12,14 +11,9 @@ from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
-import anyio
-import httpx2
 import pytest
 import requests
 import uvicorn
-from mcp import Client
-from mcp.shared.exceptions import MCPError
-from mcp.client.streamable_http import streamable_http_client
 
 from conftest import NOW, FakeResponse, raw_offer
 from deals import api, cli, ha, marktguru, service, store
@@ -124,19 +118,6 @@ def get(server, path, headers=AUTH, **params):
     return requests.get(f"{server}{path}", params=params, headers=headers, timeout=10)
 
 
-def mcp(server, mode="auto", token=TOKEN):
-    """Runs `steps(client)` against the server's /mcp in a fresh MCP session."""
-    def run(steps):
-        async def main():
-            async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http:
-                async with Client(streamable_http_client(f"{server}/mcp", http_client=http), mode=mode) as client:
-                    return await steps(client)
-
-        return anyio.run(main)
-
-    return run
-
-
 def offers(result, part="current"):
     return [offer for group in result[part] for offer in group["offers"]]
 
@@ -145,17 +126,12 @@ def offers(result, part="current"):
 
 
 @pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer wrong"}, {"Authorization": f"Basic {TOKEN}"}])
-@pytest.mark.parametrize("path", ["/api/find", "/api/watchlist", "/api/status", "/mcp", "/elsewhere"])
+@pytest.mark.parametrize("path", ["/api/find", "/api/watchlist", "/api/status", "/elsewhere"])
 def test_requests_without_the_token_get_401(server, fake_marktguru, path, headers):
     response = get(server, path, headers=headers, q="Butter")
     assert response.status_code == 401
     assert response.headers["WWW-Authenticate"] == "Bearer"
     assert fake_marktguru.calls == []
-
-
-def test_mcp_post_without_the_token_gets_401(server):
-    initialize = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
-    assert requests.post(f"{server}/mcp", json=initialize, timeout=10).status_code == 401
 
 
 def test_healthz_is_open_and_reports_the_last_watchlist_run(server, deals, clock):
@@ -177,19 +153,6 @@ def test_healthz_reports_an_unreachable_store(server, deals, tmp_path):
     response = get(server, "/healthz", headers={})
     assert response.status_code == 503
     assert response.json() == {"status": "error", "store": "unreachable"}
-
-
-def test_a_lan_host_name_is_accepted(server):
-    """Claude reaches the service by its LAN address, not localhost."""
-    response = requests.post(
-        f"{server}/mcp",
-        headers={**AUTH, "Host": "deals.lan:30083", "Accept": "application/json, text/event-stream"},
-        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}},
-        timeout=10,
-    )
-    assert response.status_code == 200
-    assert response.json()["result"]["serverInfo"]["name"] == "deals"
 
 
 # --- JSON API ---
@@ -335,118 +298,26 @@ def test_status_is_ok_when_fresh_keys_succeed(deals, fake_marktguru):
     assert status["marktguru"]["health"] == "ok"
 
 
-# --- MCP ---
-
-
-READ_TOOLS = {"find_offers", "watchlist_deals"}
-WRITE_TOOLS = {"watchlist_add", "watchlist_remove", "add_to_shopping_list"}
-
-
-@pytest.mark.parametrize("mode", ["auto", "legacy"])
-def test_mcp_round_trip(server, mode):
-    """`legacy` is the initialize handshake mcp-remote and older clients use."""
-    async def steps(client):
-        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-        status = await client.read_resource("deals://status")
-        prompt = await client.get_prompt("wochenangebote")
-        found = await client.call_tool("find_offers", {"query": "Butter"})
-        return client.instructions, tools, status, prompt, found
-
-    instructions, tools, status, prompt, found = mcp(server, mode)(steps)
-    assert "postcode 00000" in instructions
-    assert "never a branch" in instructions and "app-only" in instructions and "weekday and date" in instructions
-    assert set(tools) == READ_TOOLS | WRITE_TOOLS
-    for name in READ_TOOLS:
-        assert tools[name].annotations.read_only_hint is True
-    for name in WRITE_TOOLS:
-        assert tools[name].annotations.read_only_hint is None
-    assert set(tools["find_offers"].input_schema["properties"]) == {"query", "when", "stores", "limit"}
-    assert json.loads(status.contents[0].text)["budget"]["daily"] == marktguru.DAILY_BUDGET
-    assert 'watchlist_deals mit when="week"' in prompt.messages[0].content.text
-    assert not found.is_error
-    result = found.structured_content
-    assert [g["name"] for g in result["current"]] == ["Almhof Butter", "Bergwiese Feine Butter"]
-    assert offers(result)[0]["validity_en"] == "until Sat 24 Oct"
-    assert json.loads(found.content[0].text) == result
-
-
-def test_mcp_needs_the_token(server):
-    with pytest.raises(ExceptionGroup) as failure:
-        mcp(server, token="wrong")(lambda client: client.list_tools())
-    assert failure.group_contains(MCPError, match="error response", depth=2)
-
-
-def test_api_and_mcp_share_cache_and_budget(server, fake_marktguru):
-    from_api = get(server, "/api/find", q="Butter").json()
-
-    async def steps(client):
-        cached = await client.call_tool("find_offers", {"query": "butter", "when": "week"})
-        fresh = await client.call_tool("find_offers", {"query": "Quark"})
-        return cached.structured_content, fresh.structured_content
-
-    from_mcp, quark = mcp(server)(steps)
+def test_api_find_shares_cache_and_budget(server, fake_marktguru):
+    first = get(server, "/api/find", q="Butter").json()
+    cached = get(server, "/api/find", q="butter", when="week").json()
+    other = get(server, "/api/find", q="Quark").json()
     assert fake_marktguru.searches == ["Butter", "Quark"]
-    assert (from_api["from_cache"], from_mcp["from_cache"]) == (False, True)
-    assert from_mcp["fetched_at"] == from_api["fetched_at"]
-    assert from_mcp["budget_left"] == from_api["budget_left"] == marktguru.DAILY_BUDGET - 1
-    assert quark["budget_left"] == marktguru.DAILY_BUDGET - 2
+    assert (first["from_cache"], cached["from_cache"]) == (False, True)
+    assert cached["fetched_at"] == first["fetched_at"]
+    assert cached["budget_left"] == first["budget_left"] == marktguru.DAILY_BUDGET - 1
+    assert other["budget_left"] == marktguru.DAILY_BUDGET - 2
     assert get(server, "/api/status").json()["budget"]["used_today"] == 2
 
 
-def test_mcp_tool_errors_are_tool_results(server):
-    async def steps(client):
-        return await client.call_tool("find_offers", {"query": "Butter", "limit": 0})
-
-    result = mcp(server)(steps)
-    assert result.is_error
+# --- writes against a fake Home Assistant ---
 
 
-# --- write tools against a fake Home Assistant ---
-
-
-def test_watchlist_add_and_remove(server, fake_ha):
-    async def steps(client):
-        added = await client.call_tool("watchlist_add", {"item": "  Philadelphia  Nature "})
-        again = await client.call_tool("watchlist_add", {"item": "philadelphia nature"})
-        removed = await client.call_tool("watchlist_remove", {"item": "BUTTER"})
-        missing = await client.call_tool("watchlist_remove", {"item": "Quark"})
-        return added, again, removed, missing
-
-    added, again, removed, missing = mcp(server)(steps)
-    assert added.structured_content["added"] is True
-    assert again.structured_content == {"added": False, "item": "Philadelphia Nature", "list": WATCHLIST,
-                                        "reason": "already on the watchlist"}
-    assert removed.structured_content == {"removed": True, "item": "Butter", "list": WATCHLIST}
-    assert missing.is_error and "it has Philadelphia Nature" in missing.content[0].text
-    assert fake_ha.summaries(WATCHLIST) == ["Philadelphia Nature"]
-    assert fake_ha.writes == [
-        ("todo/add_item", {"entity_id": WATCHLIST, "item": "Philadelphia Nature"}),
-        ("todo/remove_item", {"entity_id": WATCHLIST, "item": "w1"}),
-    ]
-
-
-def test_add_to_shopping_list(server, deals, fake_ha):
+def test_add_to_shopping_list_names_an_upcoming_offers_full_span(server, deals, fake_ha):
     get(server, "/api/find", q="Butter")
-
-    async def steps(client):
-        app_price = await client.call_tool("add_to_shopping_list", {"offer_key": "marktguru:2"})
-        twice = await client.call_tool("add_to_shopping_list", {"offer_key": "marktguru:2"})
-        upcoming = await client.call_tool("add_to_shopping_list", {"offer_key": "marktguru:3"})
-        ended = await client.call_tool("add_to_shopping_list", {"offer_key": "marktguru:5"})
-        unknown = await client.call_tool("add_to_shopping_list", {"offer_key": "marktguru:999"})
-        return app_price, twice, upcoming, ended, unknown
-
-    app_price, twice, upcoming, ended, unknown = mcp(server)(steps)
-    assert app_price.structured_content["item"] == "Bergwiese Feine Butter 1,29 € (Markt C, bis Sa 24.10., App-Preis)"
-    assert app_price.structured_content["offer"]["validity"] == "bis Sa 24.10."
-    assert twice.structured_content["added"] is False
-    assert upcoming.structured_content["item"] == "Weidegold Beste Butter 1,49 € (Markt F, ab Mo 26.10. bis Sa 31.10.)"
-    assert ended.is_error and "ended on 2026-10-17" in ended.content[0].text
-    assert unknown.is_error and "no stored offer 'marktguru:999'" in unknown.content[0].text
-    assert fake_ha.summaries(SHOPPING) == [
-        "Milch", "Bergwiese Feine Butter 1,29 € (Markt C, bis Sa 24.10., App-Preis)",
-        "Weidegold Beste Butter 1,49 € (Markt F, ab Mo 26.10. bis Sa 31.10.)",
-    ]
+    upcoming = deals.add_to_shopping_list("marktguru:3")
+    assert upcoming["item"] == "Weidegold Beste Butter 1,49 € (Markt F, ab Mo 26.10. bis Sa 31.10.)"
+    assert fake_ha.summaries(SHOPPING) == ["Milch", upcoming["item"]]
 
 
 def test_add_to_shopping_list_again_on_a_later_day(server, deals, fake_ha):
@@ -482,10 +353,10 @@ def test_add_to_shopping_list_keeps_offers_of_different_weeks_apart(server, deal
     ]
 
 
-def test_write_tools_report_home_assistant_failures(deals, fake_ha):
+def test_writes_report_home_assistant_failures(deals, fake_ha):
     fake_ha.status = 500
     with pytest.raises(service.UpstreamError, match=r"Home Assistant did not answer \(HTTP 500\)"):
-        deals.watchlist_add("Quark")
+        deals.watchlist_remove("Butter")
 
 
 # --- push actions: POST /api/shopping-list and /api/watchlist/remove ---
@@ -505,7 +376,7 @@ def test_push_actions_need_the_token(server, deals, fake_ha, path, body, headers
     assert fake_ha.writes == []
 
 
-def test_api_shopping_list_answers_like_the_mcp_tool(server, deals, fake_ha):
+def test_api_shopping_list_adds_an_offer_once(server, deals, fake_ha):
     get(server, "/api/find", q="Butter")
     first = post(server, "/api/shopping-list", {"offer_key": "marktguru:2"})
     twice = post(server, "/api/shopping-list", {"offer_key": "marktguru:2"})
@@ -524,11 +395,6 @@ def test_api_shopping_list_answers_like_the_mcp_tool(server, deals, fake_ha):
     assert twice.json()["reason"] == "already on the shopping list"
     assert fake_ha.summaries(SHOPPING) == ["Milch", "Bergwiese Feine Butter 1,29 € (Markt C, bis Sa 24.10., App-Preis)"]
 
-    async def steps(client):
-        return await client.call_tool("add_to_shopping_list", {"offer_key": "marktguru:2"})
-
-    assert mcp(server)(steps).structured_content == twice.json()
-
 
 def test_api_shopping_list_errors(server, deals, fake_ha):
     get(server, "/api/find", q="Butter")
@@ -544,7 +410,7 @@ def test_api_shopping_list_errors(server, deals, fake_ha):
     assert fake_ha.summaries(SHOPPING) == ["Milch"]
 
 
-def test_api_watchlist_remove_answers_like_the_mcp_tool(server, fake_ha):
+def test_api_watchlist_remove(server, fake_ha):
     fake_ha.lists[WATCHLIST].append({"uid": "w2", "summary": "Bio: Quark", "status": "needs_action"})
 
     removed = post(server, "/api/watchlist/remove", {"item": "Bio: Quark"})
@@ -553,10 +419,10 @@ def test_api_watchlist_remove_answers_like_the_mcp_tool(server, fake_ha):
     assert removed.json() == {"removed": True, "item": "Bio: Quark", "list": WATCHLIST}
     assert fake_ha.summaries(WATCHLIST) == ["Butter"]
 
-    async def steps(client):
-        return await client.call_tool("watchlist_remove", {"item": "Butter"})
+    other_case = post(server, "/api/watchlist/remove", {"item": "BUTTER"})
 
-    assert mcp(server)(steps).structured_content == {"removed": True, "item": "Butter", "list": WATCHLIST}
+    assert other_case.json() == {"removed": True, "item": "Butter", "list": WATCHLIST}
+    assert fake_ha.summaries(WATCHLIST) == []
 
 
 def test_api_watchlist_remove_finds_an_item_stored_with_stray_spaces(server, fake_ha):
@@ -642,26 +508,6 @@ def test_api_shopping_list_add_gets_the_longer_timeout(server, deals, fake_ha):
     post(server, "/api/shopping-list", {"offer_key": "marktguru:1"})
 
     assert fake_ha.add_timeouts == [60]
-
-
-def test_mcp_shopping_list_add_gets_the_longer_timeout(server, deals, fake_ha):
-    get(server, "/api/find", q="Butter")
-
-    async def steps(client):
-        await client.call_tool("add_to_shopping_list", {"offer_key": "marktguru:1"})
-
-    mcp(server)(steps)
-
-    assert fake_ha.add_timeouts == [60]
-
-
-def test_watchlist_add_keeps_the_general_timeout(server, fake_ha):
-    async def steps(client):
-        await client.call_tool("watchlist_add", {"item": "Quark"})
-
-    mcp(server)(steps)
-
-    assert fake_ha.add_timeouts == [ha.REQUEST_TIMEOUT]
 
 
 def test_api_shopping_list_waits_for_a_slow_add(server, slow_ha, monkeypatch):
