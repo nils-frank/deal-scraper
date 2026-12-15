@@ -28,15 +28,16 @@ that is the first check against it).
 Decided on 2026-10-24 ("lets go with B for now"): deal-scraper grows from a
 twice-weekly batch job into a small homelab deal service. Current grocery
 offers can then be asked for conversationally ("where can I get butter right
-now?") through an agent in Claude Code and Claude Desktop, and Home Assistant
-can show more than text. It is built in phases:
+now?"), and Home Assistant can show more than text. An MCP server for Claude
+Code and Claude Desktop was part of phase 2; it went unused and was removed on
+2026-12-15. It is built in phases:
 
 | Phase | Scope | Status |
 |---|---|---|
 | 1. Core | `src/deals/` package; offer store v2 with an in-place migration; Marktguru client with key cache, query cache and a shared daily budget; query engine and `deals find`; category signal and verdict log in the batch run | Built |
-| 2. Service and agents | HTTP API, MCP server and `/healthz` in a long-running container from the same image, sharing the SQLite file; write tools for the watchlist and the shopping list; deploy config in the homelab repo | Built and live on `raspi4-02`; deploy config in the homelab repo |
+| 2. Service | HTTP API and `/healthz` in a long-running container from the same image, sharing the SQLite file; write routes for the watchlist and the shopping list; deploy config in the homelab repo | Built and live on `raspi4-02`; deploy config in the homelab repo |
 | 3. Home Assistant | REST sensor and an image card in the existing Angebote tab of the Overview dashboard, an Assist sentence, an actionable push | Push and its routes built in deal-scraper; Home Assistant config in the homelab repo |
-| 4. Refinement | MCP Apps cards in Claude Desktop, `price_history`, the keep-or-drop decision on the LLM tier | Planned |
+| 4. Refinement | `price_history`, the keep-or-drop decision on the LLM tier | Planned |
 
 ### Layout
 
@@ -48,10 +49,10 @@ One image, one console script `deals`:
   push described under "Binding decisions".
 - `deals find <query> [--when now|week|upcoming] [--json|--speech]` answers one
   question from the command line.
-- `deals serve [--host] [--port]` is the always-on deal service: the JSON API,
-  the MCP server at `/mcp` and `/healthz` on one port. It runs as a second,
-  long-lived container from the same image next to the batch, on the same
-  SQLite file. The README lists its routes, tools and client setup.
+- `deals serve [--host] [--port]` is the always-on deal service: the JSON API
+  and `/healthz` on one port. It runs as a second, long-lived container from
+  the same image next to the batch, on the same SQLite file. The README lists
+  its routes.
 
 | Module | Role |
 |---|---|
@@ -62,9 +63,8 @@ One image, one console script `deals`:
 | `llm_escalate.py` | Local model for the uncertain middle, batch only |
 | `ha.py` | Home Assistant REST calls |
 | `watchlist_run.py` | The batch run |
-| `service.py` | The deal service's reads and writes, shared by the API and the MCP server |
-| `api.py` | Starlette app: JSON routes, `/healthz`, bearer token check, `/mcp` mounted |
-| `mcp_server.py` | MCP tools, the `deals://status` resource, the `wochenangebote` prompt, server instructions |
+| `service.py` | The deal service's reads and writes |
+| `api.py` | Starlette app: JSON routes, `/healthz`, bearer token check |
 | `cli.py` | Command line |
 
 ### Binding decisions
@@ -113,29 +113,19 @@ One image, one console script `deals`:
   The category never accepts an offer on its own, because margarine and
   spreads also sit in "Butter". Every verdict lands in `matches` with its
   method (`fuzzy`, `category` or `llm`); the logged escalation rate decides
-  whether the model stays. Interactive answers carry no model: the calling
-  agent judges the candidates.
+  whether the model stays. Interactive answers carry no model.
 - **Deal service (decisions 1, 5, 6, 8 and 13).** One always-on process
-  (`deals serve`) serves Home Assistant and agents from one query engine:
-  - the JSON routes and the MCP tools are thin wrappers over `service.py`, so
-    `/api/find` and `find_offers` give the same answer, and both share the
-    batch's cache and budget through the store file;
+  (`deals serve`) serves Home Assistant from the query engine:
+  - the JSON routes are thin wrappers over `service.py` and share the batch's
+    cache and budget through the store file;
   - every request opens its own SQLite connection; the schema is migrated once
     at startup;
-  - MCP runs on the official Python SDK (v2) over Streamable HTTP, stateless
-    with JSON responses, so Claude Code connects directly and Claude Desktop
-    through a pinned `mcp-remote` started by a Keychain launcher. The SDK's
-    Host/Origin check is off: it guards localhost servers against DNS
-    rebinding, while this one is reached by its LAN name or address and a
-    rebinding page cannot send the token;
   - auth is one bearer token from `DEAL_SERVICE_TOKEN` over LAN HTTP, until
     the homelab's HTTPS name lands. Every path except `/healthz` answers 401
     without it, and the service refuses to start without a token;
-  - the read tools carry `readOnlyHint`; the write tools (`watchlist_add`,
-    `watchlist_remove`, `add_to_shopping_list`) carry none, so Claude asks
-    before each call. They write Home Assistant to-do lists with the batch's
+  - the write routes change Home Assistant to-do lists with the batch's
     `HA_TOKEN`;
-  - `watchlist_deals` reads the newest verdict per watchlist item and offer
+  - `/api/watchlist` reads the newest verdict per watchlist item and offer
     from `matches`, for the items of the last finished watchlist run, which
     the run records in `kv`. It never searches;
   - `/healthz` reports whether the store answers and the age of the last
@@ -155,11 +145,11 @@ One image, one console script `deals`:
   - action `DEALS_UNWATCH:<item>` ("Von Watchlist entfernen"), with the item
     exactly as it is on the watchlist. The automation splits every action at
     the first `:`;
-  - `POST /api/shopping-list` with `{"offer_key": "..."}` behaves and answers
-    like the MCP tool `add_to_shopping_list` (decision 8: absolute label on
+  - `POST /api/shopping-list` with `{"offer_key": "..."}` puts the offer
+    on the shopping list (decision 8: absolute label on
     `todo.mealie_lebensmittel`, no duplicate entry);
-  - `POST /api/watchlist/remove` with `{"item": "..."}` behaves and answers
-    like the MCP tool `watchlist_remove`. This replaces the planned "Nicht mehr
+  - `POST /api/watchlist/remove` with `{"item": "..."}` takes the item
+    off the watchlist. This replaces the planned "Nicht mehr
     melden" mute of a single offer: an offer already pushed is never pushed
     again anyway, and next week's flyer brings new offers for the same product,
     so a mute would have changed nothing the household could see;
@@ -174,14 +164,14 @@ One image, one console script `deals`:
 
 Recorded so they are not lost, each with the trigger to revisit it.
 
-- **Option C, a public connector** ("might be an option later"): expose the
-  MCP endpoint through Tailscale Funnel or a Cloudflare Tunnel, put OAuth in
-  front, and register it as a claude.ai custom connector. Deal questions would
-  then work in claude.ai web, natively in Claude Desktop, and in the Claude
-  mobile app. It costs a public endpoint into the homelab, an OAuth server to
-  run, and a worse ToS posture, since a public tool reads as "offered as a
-  service" and lets others drive its traffic. Trigger: wanting deal answers
-  from the Claude mobile app rather than the Home Assistant app.
+- **Option C, a public connector** ("might be an option later"): bring back an
+  MCP endpoint, expose it through Tailscale Funnel or a Cloudflare Tunnel, put
+  OAuth in front, and register it as a claude.ai custom connector. Deal
+  questions would then work in claude.ai web, natively in Claude Desktop, and
+  in the Claude mobile app. It costs a public endpoint into the homelab, an
+  OAuth server to run, and a worse ToS posture, since a public tool reads as
+  "offered as a service" and lets others drive its traffic. Trigger: wanting
+  deal answers from the Claude mobile app rather than the Home Assistant app.
 
 | Item | Trigger to revisit |
 |---|---|

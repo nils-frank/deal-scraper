@@ -1,10 +1,9 @@
-"""The deal service core: what the JSON API and the MCP server answer.
+"""The deal service core: what the JSON API answers.
 
-`api.py` and `mcp_server.py` are thin wrappers over DealService, so Home
-Assistant and an agent get the same answer to the same question. Every call
-opens its own connection to the store file the watchlist run uses, so the
-service and the batch share one Marktguru cache and one daily search budget.
-Read calls never write notified_offers or the match log.
+`api.py` is a thin wrapper over DealService. Every call opens its own
+connection to the store file the watchlist run uses, so the service and the
+batch share one Marktguru cache and one daily search budget. Read calls never
+write notified_offers or the match log.
 
 The write calls change Home Assistant to-do lists through `ha`, with the same
 HA_TOKEN the batch uses: the watchlist and the shopping list.
@@ -67,7 +66,7 @@ class Settings:
     @classmethod
     def from_env(cls, environ: Mapping[str, str] = os.environ) -> Settings:
         """Refuses to configure a service without its bearer token. HA_TOKEN is
-        required too, since the write tools need it."""
+        required too, since the write calls need it."""
         missing = [name for name in ("DEAL_SCRAPER_PLZ", TOKEN_ENV, "HA_TOKEN") if not environ.get(name)]
         if missing:
             raise ConfigError(f"set {', '.join(missing)} to start the deal service")
@@ -232,17 +231,6 @@ class DealService:
 
     # --- writes ---
 
-    def watchlist_add(self, item: str) -> dict:
-        item = " ".join((item or "").split())
-        if not item:
-            raise InvalidRequest("the item must not be empty")
-        entity = self.settings.watchlist_entity
-        existing = _find_item(self._ha(ha.get_todo_items, entity), item)
-        if existing:
-            return {"added": False, "item": existing["summary"], "list": entity, "reason": "already on the watchlist"}
-        self._ha(ha.add_todo_item, entity, item)
-        return {"added": True, "item": item, "list": entity, "note": "The next watchlist run searches offers for it."}
-
     def watchlist_remove(self, item: str) -> dict:
         entity = self.settings.watchlist_entity
         items = self._ha(ha.get_todo_items, entity)
@@ -260,7 +248,7 @@ class DealService:
         with self._store() as conn:
             offer = store.get_offer(conn, (offer_key or "").strip())
         if offer is None:
-            raise NotFound(f"no stored offer {offer_key!r}; pass an offer_key from find_offers or watchlist_deals")
+            raise NotFound(f"no stored offer {offer_key!r}; pass an offer_key from /api/find or /api/watchlist")
         if offer.valid_to < today:
             raise InvalidRequest(f"this offer ended on {offer.valid_to.isoformat()}")
         text = query.format_shopping_item(offer, today)
